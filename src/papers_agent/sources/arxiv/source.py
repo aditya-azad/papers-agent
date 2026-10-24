@@ -1,0 +1,483 @@
+import asyncio
+import os
+import secrets
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from pathlib import Path
+
+import httpx
+from defusedxml import ElementTree as DefusedElementTree
+
+from papers_agent.errors import (
+    PaperNotFoundError,
+    PaperSourceError,
+)
+from papers_agent.pdf import (
+    TempPdf,
+    doi_file_base,
+    extract_pdf_images,
+    extract_pdf_text,
+)
+from papers_agent.sources.arxiv.paper import (
+    ARXIV_DOI_PREFIX,
+    ARXIV_ID_PATTERN,
+    arxiv_id_for_doi,
+    arxiv_id_from_url,
+    base_arxiv_id,
+    doi_for_arxiv_url,
+    paper_from_arxiv_fields,
+)
+from papers_agent.sources.base import PaperSource
+from papers_agent.types import (
+    Doi,
+    LocalPath,
+    NonEmptyStr,
+    Paper,
+    Url,
+    UTCDatetime,
+)
+
+_BASE_URL = "https://export.arxiv.org/api/query"
+_OAI_BASE_URL = "https://oaipmh.arxiv.org/oai"
+_PDF_URL_TEMPLATE = "https://arxiv.org/pdf/{arxiv_id}"
+_HTML_URL_TEMPLATE = "https://arxiv.org/html/{arxiv_id}"
+_PDF_MAGIC = b"%PDF"
+_REQUEST_TIMEOUT_SECONDS = 30.0
+_PDF_REQUEST_TIMEOUT_SECONDS = 120.0
+_ATOM = "http://www.w3.org/2005/Atom"
+_ARXIV = "http://arxiv.org/schemas/atom"
+_OAI = "http://www.openarchives.org/OAI/2.0/"
+_OAI_ARXIV = "http://arxiv.org/OAI/arXiv/"
+_OAI_METADATA_PREFIX = "arXiv"
+_OAI_IDENTIFIER_PREFIX = "oai:arXiv.org:"
+_OAI_NOT_FOUND_ERROR_CODE = "idDoesNotExist"
+_USER_AGENT = "papers-agent/0.1.0"
+_ARXIV_DATE_FORMAT = "%Y%m%d%H%M"
+
+_ALPHAXIV_API_URL = "https://api.alphaxiv.org"
+_ALPHAXIV_DISCOVER_PATH = "/search/v2/paper/discover/embedding"
+_ALPHAXIV_MAX_ATTEMPTS = 3
+_ALPHAXIV_MAX_RETRY_WAIT_SECONDS = 5.0
+_HTTP_TOO_MANY_REQUESTS = 429
+
+
+def _random_email() -> str:
+    return f"{secrets.token_hex(12)}@example.org"
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        return None
+
+
+def _arxiv_ids_from_alphaxiv_hits(hits: object) -> list[str]:
+    if not isinstance(hits, list):
+        raise PaperSourceError("invalid alphaxiv response")
+    arxiv_ids: list[str] = []
+    for hit in hits:
+        paper_id = hit.get("paperId") if isinstance(hit, dict) else None
+        if not isinstance(paper_id, str) or not paper_id:
+            continue
+        arxiv_id = base_arxiv_id(paper_id.lower())
+        if ARXIV_ID_PATTERN.fullmatch(arxiv_id) and arxiv_id not in arxiv_ids:
+            arxiv_ids.append(arxiv_id)
+    return arxiv_ids
+
+
+class _BibliographyExtractor(HTMLParser):
+    _BIB_ITEM_CLASS = "ltx_bibitem"
+    _BIB_TAG_CLASS = "ltx_tag_bibitem"
+    _SEPARATING_TAGS = frozenset(
+        {"p", "li", "span", "div", "td", "br", "h1", "h2", "h3", "h4"}
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.references: list[str] = []
+        self._in_item = False
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def _classes(self, attrs: list[tuple[str, str | None]]) -> list[str]:
+        for name, value in attrs:
+            if name == "class" and value:
+                return value.split()
+        return []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        classes = self._classes(attrs)
+        if tag == "li" and self._BIB_ITEM_CLASS in classes:
+            self.finish()
+            self._in_item = True
+        elif self._in_item:
+            if self._BIB_TAG_CLASS in classes:
+                self._skip_depth += 1
+            elif tag in self._SEPARATING_TAGS:
+                self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self._in_item:
+            return
+        if self._skip_depth and tag == "span":
+            self._skip_depth -= 1
+        elif tag == "li":
+            self.finish()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._in_item and tag in self._SEPARATING_TAGS:
+            self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_item and not self._skip_depth:
+            self._parts.append(data)
+
+    def finish(self) -> None:
+        if self._in_item:
+            text = " ".join("".join(self._parts).split())
+            if text:
+                self.references.append(text)
+        self._in_item = False
+        self._skip_depth = 0
+        self._parts = []
+
+    def extract(self, html: str) -> list[str]:
+        self.feed(html)
+        self.finish()
+        return self.references
+
+
+class ArxivSource(PaperSource):
+    doi_prefix = ARXIV_DOI_PREFIX
+
+    def __init__(self) -> None:
+        super().__init__("arxiv")
+
+    async def search(self, keyword: NonEmptyStr, limit: int) -> list[Paper]:
+        data = await self._request(
+            _BASE_URL,
+            {
+                "search_query": f"all:{keyword}",
+                "max_results": str(limit),
+                "sortBy": "relevance",
+                "sortOrder": "descending",
+            },
+        )
+        return [self._paper_from_entry(entry) for entry in self._entries(data)]
+
+    async def semantic_search_ids(self, query: NonEmptyStr, limit: int) -> list[str]:
+        return (await self._alphaxiv_semantic_ids(query))[:limit]
+
+    async def _alphaxiv_semantic_ids(self, query: str) -> list[str]:
+        response = await self._alphaxiv_response(query)
+        try:
+            hits = response.json()
+        except ValueError as exc:
+            raise PaperSourceError("invalid alphaxiv response") from exc
+        return _arxiv_ids_from_alphaxiv_hits(hits)
+
+    async def _alphaxiv_response(self, query: str) -> httpx.Response:
+        base_url = os.environ.get("ALPHAXIV_API_URL") or _ALPHAXIV_API_URL
+        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS) as client:
+            response = await self._alphaxiv_get(
+                client,
+                f"{base_url}{_ALPHAXIV_DISCOVER_PATH}",
+                {"q": query, "prioritize": "default"},
+                {"User-Agent": _USER_AGENT},
+            )
+        self._raise_for_status(response, "alphaxiv")
+        return response
+
+    async def papers_by_ids(self, arxiv_ids: list[str]) -> dict[str, Paper]:
+        data = await self._request(
+            _BASE_URL,
+            {
+                "id_list": ",".join(arxiv_ids),
+                "max_results": str(len(arxiv_ids)),
+            },
+        )
+        papers: dict[str, Paper] = {}
+        for entry in self._entries(data):
+            paper = self._paper_from_entry(entry)
+            papers[paper.url.rsplit("/", 1)[-1]] = paper
+        return papers
+
+    async def get_papers_in_date_range(
+        self, start: UTCDatetime, end: UTCDatetime, limit: int
+    ) -> list[Paper]:
+        return await self._date_range_api(start, end, limit)
+
+    async def _date_range_api(
+        self, start: UTCDatetime, end: UTCDatetime, limit: int
+    ) -> list[Paper]:
+        data = await self._request(
+            _BASE_URL,
+            {
+                "search_query": (
+                    f"submittedDate:[{start.strftime(_ARXIV_DATE_FORMAT)}"
+                    f" TO {end.strftime(_ARXIV_DATE_FORMAT)}]"
+                ),
+                "max_results": str(limit),
+                "sortBy": "submittedDate",
+                "sortOrder": "descending",
+            },
+        )
+        return [self._paper_from_entry(entry) for entry in self._entries(data)]
+
+    def doi_for_url(self, url: Url) -> Doi:
+        return doi_for_arxiv_url(url)
+
+    async def get_paper_by_url(self, url: Url) -> Paper:
+        arxiv_id = arxiv_id_from_url(url)
+        if arxiv_id is None:
+            raise PaperNotFoundError(f"no arxiv paper for url {url}")
+        return await self._get_by_id(arxiv_id)
+
+    async def get_paper_by_doi(self, doi: Doi) -> Paper:
+        return await self._get_by_id(arxiv_id_for_doi(doi))
+
+    async def download_pdf(self, doi: Doi, directory: LocalPath) -> Path:
+        arxiv_id = arxiv_id_for_doi(doi)
+        path = Path(directory) / f"{doi_file_base(doi)}.pdf"
+        return await self._download_pdf_by_id(arxiv_id, path)
+
+    async def get_pdf_text(self, doi: Doi) -> str:
+        return await self._with_pdf(doi, extract_pdf_text)
+
+    async def get_references(self, doi: Doi) -> list[str]:
+        arxiv_id = base_arxiv_id(arxiv_id_for_doi(doi))
+        url = _HTML_URL_TEMPLATE.format(arxiv_id=arxiv_id)
+        response = await self._get(
+            url, follow_redirects=True, context="arxiv html request"
+        )
+        if response.status_code == 404:
+            raise PaperSourceError(f"arxiv has no html version for paper {arxiv_id}")
+        self._raise_for_status(response)
+        references = await asyncio.to_thread(
+            _BibliographyExtractor().extract, response.text
+        )
+        if not references:
+            raise PaperSourceError(
+                f"no bibliography found in the arxiv html version of {arxiv_id}"
+            )
+        return references
+
+    async def get_pdf_images(self, doi: Doi, directory: LocalPath) -> list[Path]:
+        images_dir = Path(directory)
+        return await self._with_pdf(
+            doi,
+            lambda tmp_path: extract_pdf_images(
+                tmp_path, images_dir, doi_file_base(doi)
+            ),
+        )
+
+    async def _with_pdf[T](self, doi: Doi, extract: Callable[[Path], T]) -> T:
+        with TempPdf() as tmp_path:
+            await self._download_pdf_by_id(arxiv_id_for_doi(doi), tmp_path)
+            return await asyncio.to_thread(extract, tmp_path)
+
+    async def _download_pdf_by_id(self, arxiv_id: str, path: Path) -> Path:
+        url = _PDF_URL_TEMPLATE.format(arxiv_id=arxiv_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f"{path.name}.{secrets.token_hex(6)}.part")
+        complete = False
+        try:
+            headers = self._headers()
+            async with httpx.AsyncClient(
+                timeout=_PDF_REQUEST_TIMEOUT_SECONDS, follow_redirects=True
+            ) as client:
+                try:
+                    async with client.stream("GET", url, headers=headers) as response:
+                        if response.status_code != 200:
+                            raise PaperSourceError(
+                                f"arxiv returned status {response.status_code}"
+                            )
+                        with tmp_path.open("wb") as fh:
+                            async for chunk in response.aiter_bytes():
+                                fh.write(chunk)
+                except httpx.HTTPError as exc:
+                    raise PaperSourceError("arxiv pdf request failed") from exc
+            with tmp_path.open("rb") as fh:
+                magic = fh.read(len(_PDF_MAGIC))
+            if magic != _PDF_MAGIC:
+                raise PaperSourceError(f"arxiv did not return a pdf for {url}")
+            tmp_path.replace(path)
+            complete = True
+            return path
+        finally:
+            if not complete:
+                tmp_path.unlink(missing_ok=True)
+
+    async def _get_by_id(self, arxiv_id: str) -> Paper:
+        base_id = base_arxiv_id(arxiv_id)
+        data = await self._request(
+            _OAI_BASE_URL,
+            {
+                "verb": "GetRecord",
+                "identifier": f"{_OAI_IDENTIFIER_PREFIX}{base_id}",
+                "metadataPrefix": _OAI_METADATA_PREFIX,
+            },
+        )
+        metadata = self._oai_metadata(data, base_id)
+        return self._paper_from_oai_metadata(metadata, base_id)
+
+    @staticmethod
+    async def _alphaxiv_get(
+        client: httpx.AsyncClient,
+        url: str,
+        params: dict[str, str],
+        headers: dict[str, str],
+    ) -> httpx.Response:
+        for attempt in range(1, _ALPHAXIV_MAX_ATTEMPTS + 1):
+            try:
+                response = await client.get(url, params=params, headers=headers)
+            except httpx.HTTPError as exc:
+                raise PaperSourceError("alphaxiv request failed") from exc
+            if response.status_code != _HTTP_TOO_MANY_REQUESTS:
+                return response
+            retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+            wait = retry_after if retry_after is not None else float(attempt)
+            if (
+                attempt == _ALPHAXIV_MAX_ATTEMPTS
+                or wait > _ALPHAXIV_MAX_RETRY_WAIT_SECONDS
+            ):
+                break
+            await asyncio.sleep(wait)
+        raise PaperSourceError(
+            "alphaxiv is rate-limiting requests "
+            f"(status {_HTTP_TOO_MANY_REQUESTS}); retry later"
+        )
+
+    async def _request(self, url: str, params: dict[str, str]) -> str:
+        response = await self._get(url, params)
+        self._raise_for_status(response)
+        return response.text
+
+    async def _get(
+        self,
+        url: str,
+        params: dict[str, str] | None = None,
+        *,
+        follow_redirects: bool = False,
+        context: str = "arxiv request",
+    ) -> httpx.Response:
+        async with httpx.AsyncClient(
+            timeout=_REQUEST_TIMEOUT_SECONDS, follow_redirects=follow_redirects
+        ) as client:
+            try:
+                return await client.get(url, params=params, headers=self._headers())
+            except httpx.HTTPError as exc:
+                raise PaperSourceError(f"{context} failed") from exc
+
+    @staticmethod
+    def _headers() -> dict[str, str]:
+        return {"User-Agent": f"{_USER_AGENT} (mailto:{_random_email()})"}
+
+    @staticmethod
+    def _raise_for_status(response: httpx.Response, service: str = "arxiv") -> None:
+        if response.status_code != 200:
+            raise PaperSourceError(f"{service} returned status {response.status_code}")
+
+    def _oai_metadata(self, data: str, base_id: str) -> ET.Element:
+        root = self._parse(data)
+        error = root.find(f"{{{_OAI}}}error")
+        if error is not None:
+            code = error.get("code") or "unknown"
+            if code == _OAI_NOT_FOUND_ERROR_CODE:
+                raise PaperNotFoundError(f"no arxiv paper for id {base_id}")
+            text = " ".join(error.text.split()) if error.text else ""
+            raise PaperSourceError(f"arxiv oai error {code}: {text}")
+        path = (
+            f"{{{_OAI}}}GetRecord/{{{_OAI}}}record/"
+            f"{{{_OAI}}}metadata/{{{_OAI_ARXIV}}}arXiv"
+        )
+        metadata = root.find(path)
+        if metadata is None:
+            raise PaperSourceError(f"missing arxiv oai metadata for id {base_id}")
+        return metadata
+
+    def _parse(self, data: str) -> ET.Element:
+        try:
+            return DefusedElementTree.fromstring(data)
+        except ET.ParseError as exc:
+            raise PaperSourceError("invalid arxiv response") from exc
+
+    def _entries(self, data: str) -> list[ET.Element]:
+        return self._parse(data).findall(f"{{{_ATOM}}}entry")
+
+    def _paper_from_oai_metadata(self, metadata: ET.Element, base_id: str) -> Paper:
+        record_id = self._required_text(metadata, f"{{{_OAI_ARXIV}}}id").lower()
+        if record_id != base_id:
+            raise PaperSourceError(
+                f"arxiv oai returned id {record_id} for requested {base_id}"
+            )
+        return paper_from_arxiv_fields(
+            base_id=base_id,
+            name=self._required_text(metadata, f"{{{_OAI_ARXIV}}}title"),
+            doi=self._optional_text(metadata, f"{{{_OAI_ARXIV}}}doi"),
+            authors=self._oai_authors(metadata),
+            abstract=self._required_text(metadata, f"{{{_OAI_ARXIV}}}abstract"),
+            published_at=self._parse_oai_date(
+                self._optional_text(metadata, f"{{{_OAI_ARXIV}}}created")
+            ),
+        )
+
+    def _oai_authors(self, metadata: ET.Element) -> list[str]:
+        authors = []
+        for author in metadata.findall(
+            f"{{{_OAI_ARXIV}}}authors/{{{_OAI_ARXIV}}}author"
+        ):
+            keyname = self._required_text(author, f"{{{_OAI_ARXIV}}}keyname")
+            forenames = self._optional_text(author, f"{{{_OAI_ARXIV}}}forenames")
+            suffix = self._optional_text(author, f"{{{_OAI_ARXIV}}}suffix")
+            authors.append(
+                " ".join(
+                    part for part in (forenames, keyname, suffix) if part is not None
+                )
+            )
+        return authors
+
+    @staticmethod
+    def _parse_oai_date(value: str | None) -> datetime | None:
+        if value is None:
+            return None
+        return datetime.fromisoformat(value).replace(tzinfo=UTC)
+
+    def _paper_from_entry(self, entry: ET.Element) -> Paper:
+        entry_id = self._required_text(entry, f"{{{_ATOM}}}id")
+        arxiv_id = arxiv_id_from_url(entry_id)
+        if arxiv_id is None:
+            raise PaperSourceError(f"unexpected arxiv entry id {entry_id}")
+        base_id = base_arxiv_id(arxiv_id)
+        return paper_from_arxiv_fields(
+            base_id=base_id,
+            name=self._required_text(entry, f"{{{_ATOM}}}title"),
+            doi=self._optional_text(entry, f"{{{_ARXIV}}}doi"),
+            authors=[
+                author_name
+                for author in entry.findall(f"{{{_ATOM}}}author")
+                if (author_name := self._optional_text(author, f"{{{_ATOM}}}name"))
+            ],
+            abstract=self._required_text(entry, f"{{{_ATOM}}}summary"),
+            published_at=self._required_text(entry, f"{{{_ATOM}}}published"),
+        )
+
+    @staticmethod
+    def _required_text(node: ET.Element, path: str) -> str:
+        child = node.find(path)
+        if child is None or child.text is None:
+            raise PaperSourceError(f"missing {path} in arxiv entry")
+        return " ".join(child.text.split())
+
+    @staticmethod
+    def _optional_text(node: ET.Element, path: str) -> str | None:
+        child = node.find(path)
+        if child is None or child.text is None:
+            return None
+        text = " ".join(child.text.split())
+        return text or None

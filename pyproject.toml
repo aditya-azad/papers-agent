@@ -1,0 +1,33 @@
+[project]
+name = "papers-agent"
+version = "0.1.0"
+description = "MCP server exposing scholarly paper source operations as tools"
+readme = "README.md"
+license = "AGPL-3.0-only"
+authors = [
+    { name = "Aditya Azad", email = "adityaazad121@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.28.1",
+    "defusedxml>=0.7.1",
+    "mcp>=2.3.0",
+    "pymupdf>=1.25.0",
+]
+
+[project.scripts]
+papers-agent = "papers_agent:main"
+papers-agent-index = "papers_agent.sources.arxiv_backup.index:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "papers_agent"
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.4.0",
+    "ruff>=0.17.2",
+]
